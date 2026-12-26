@@ -19,6 +19,10 @@ import (
 // months, 15777000 seconds.
 const MaxSecretLifetime = 15777000 * time.Second
 
+// MinSecretLifetime is the shortest lifetime a client secret is signed for, so
+// its expiry, in whole seconds, always follows its issue.
+const MinSecretLifetime = time.Minute
+
 // DefaultSecretLifetime is how long a client secret is signed for when
 // [Config.SecretLifetime] is zero.
 const DefaultSecretLifetime = 24 * time.Hour
@@ -41,7 +45,8 @@ type ClientSecret struct {
 // NewClientSecret returns a ClientSecret for the team, the key's id, the
 // client (the Services ID) and the key itself, the contents of the .p8 file
 // Apple gives once (a PEM block holding a PKCS #8 P-256 key). A zero lifetime
-// is [DefaultSecretLifetime]; a lifetime over [MaxSecretLifetime] is refused.
+// is [DefaultSecretLifetime]; a lifetime under [MinSecretLifetime], over
+// [MaxSecretLifetime] or not whole seconds is refused.
 func NewClientSecret(teamID, keyID, clientID string, p8 []byte, lifetime time.Duration) (*ClientSecret, error) {
 	switch {
 	case teamID == "":
@@ -52,6 +57,10 @@ func NewClientSecret(teamID, keyID, clientID string, p8 []byte, lifetime time.Du
 		return nil, errors.New("apple: the client id is empty")
 	case lifetime < 0 || lifetime > MaxSecretLifetime:
 		return nil, fmt.Errorf("apple: a client secret lives at most %s, not %s", MaxSecretLifetime, lifetime)
+	case lifetime != 0 && lifetime < MinSecretLifetime:
+		return nil, fmt.Errorf("apple: a client secret lives at least %s, not %s", MinSecretLifetime, lifetime)
+	case lifetime%time.Second != 0:
+		return nil, fmt.Errorf("apple: a client secret's lifetime is whole seconds, not %s", lifetime)
 	}
 	if lifetime == 0 {
 		lifetime = DefaultSecretLifetime

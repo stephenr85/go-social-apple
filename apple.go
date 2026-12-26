@@ -5,28 +5,40 @@
 // so the user's id and email are only in the ID token; it answers by a form
 // POST from appleid.apple.com when the name or email is asked for; and its
 // client secret is a JWT the app signs. So this package owns Apple's whole
-// login: [Apple.Redirect] sends the user to Apple with a state and a nonce,
-// and [Apple.User], on the callback's POST, checks the state, exchanges the
-// code with a signed client secret, verifies the ID token against Apple's keys
-// and returns the user as a [social.Profile], which the app signs in as it
-// signs in a Google or GitHub user.
+// login in three routes:
+//
+//   - [Apple.Redirect] sends the user to Apple with a state and a nonce, kept
+//     in the package's login cookie.
+//   - [Apple.Callback] takes Apple's cross-site form POST. It runs without the
+//     session: it keeps Apple's answer in the login cookie and answers 303 to
+//     the continue route, a GET on the app's own site.
+//   - [Apple.User], on that GET, where the browser sends the app's session as
+//     usual, checks the state, exchanges the code with a signed client secret,
+//     verifies the ID token against Apple's keys and returns the user as a
+//     [social.Profile], which the app signs in as it signs in a Google or
+//     GitHub user.
+//
+// The routes, with the callback taken out of the session and CSRF middleware:
 //
 //	route.Get("/auth/apple/redirect", func(r *web.Request) *web.Response {
 //		return signIn.Redirect(r, "/dashboard")
 //	})
-//	route.Post("/auth/apple/callback", func(r *web.Request) *web.Response {
+//	route.Post("/auth/apple/callback", signIn.Callback).
+//		Without(middleware.StartSession{}, middleware.ValidateCSRFToken{})
+//	route.Get("/auth/apple/continue", func(r *web.Request) *web.Response {
 //		login, err := signIn.User(r)
 //		if err != nil {
 //			return apple.Clear(web.Fail(err))
 //		}
 //		// Find or create the user by login.Profile.Provider and
 //		// login.Profile.ID, sign them in with auth.Login, then:
-//		return apple.Clear(web.Redirect(login.ReturnTo))
+//		return apple.Clear(web.Redirect(cmp.Or(login.ReturnTo, "/")))
 //	})
 //
-// The callback's path is excluded from the CSRF check, since Apple's POST
-// carries no token: the login's state, kept in a cookie of this package, is
-// what proves the POST answers a login this browser started.
+// Apple's POST carries no CSRF token and, being cross-site, no SameSite=Lax
+// session cookie; the login's state, kept in the package's cookie, is what
+// proves it answers a login this browser started. Because the POST has no
+// session, it can neither sign anyone out nor start a session of its own.
 package apple
 
 import (
@@ -36,15 +48,18 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"go.laravel.com/auth/social"
+	"go.laravel.com/config"
 	"go.laravel.com/cookie"
 	"go.laravel.com/inertia"
 	"go.laravel.com/urls"
@@ -61,9 +76,19 @@ const (
 	KeysURL      = "https://appleid.apple.com/auth/keys"
 )
 
-// CookieName is the cookie that holds a login between the redirect and the
-// callback.
-const CookieName = "apple_login"
+// CookieName is the cookie that holds a login from the redirect to the
+// continue route. Its __Host- prefix makes the browser keep it only when it is
+// Secure, for Path / and without a Domain, so no other host, a sibling
+// subdomain included, can set it.
+const CookieName = "__Host-apple_login"
+
+// Answer limits: Apple's code, state and error are short, and the user field
+// holds a name and an email. A longer field is not kept, so the cookie stays
+// under the size browsers keep.
+const (
+	maxField     = 512
+	maxUserField = 1024
+)
 
 // loginLifetime is how long a login started by [Apple.Redirect] may take.
 const loginLifetime = 10 * time.Minute
@@ -71,6 +96,18 @@ const loginLifetime = 10 * time.Minute
 // ErrReturnTo is the HTTP 400 error of [Apple.Redirect] for a return URL that is
 // neither a path on this site nor a URL of the same origin.
 var ErrReturnTo = &web.Error{Status: http.StatusBadRequest, Message: "The return URL must be on this site."}
+
+// ErrSessionDomain is the error of [Apple.Redirect] when SESSION_DOMAIN is set:
+// the framework gives a cookie without a Domain the session's, and a browser
+// drops a __Host- cookie that has one, so no login could finish.
+var ErrSessionDomain = errors.New("apple: SESSION_DOMAIN is set, so the framework would give the __Host- login cookie a Domain, which browsers refuse; leave SESSION_DOMAIN empty to sign in with Apple")
+
+// ErrCallbackSession is the error of [Apple.Callback] when its route runs the
+// session: a cross-site POST carries no SameSite=Lax session cookie, so the
+// session middleware would answer it with a new session and sign a signed-in
+// user out. Take the route out of it with
+// Without(middleware.StartSession{}, middleware.ValidateCSRFToken{}).
+var ErrCallbackSession = errors.New("apple: the callback route runs the session middleware; register it with .Without(middleware.StartSession{}, middleware.ValidateCSRFToken{})")
 
 // Config is what signing in with Apple needs. ClientID, TeamID, KeyID and
 // PrivateKey come from Apple's developer account; [ConfigFromEnv] reads them
@@ -85,13 +122,18 @@ type Config struct {
 	KeyID string
 	// PrivateKey is the key's .p8 file: a PEM block of a PKCS #8 P-256 key.
 	PrivateKey []byte
-	// RedirectURI is the callback registered as a Return URL at Apple. A path
-	// resolves against the app's URL. Empty is /auth/apple/callback.
+	// RedirectURI is the callback registered as a Return URL at Apple, the
+	// route of [Apple.Callback]. A path resolves against the app's URL. Empty
+	// is /auth/apple/callback.
 	RedirectURI string
+	// ContinueURI is the GET route where [Apple.User] runs, on the app's own
+	// site; [Apple.Callback] answers 303 to it. Empty is /auth/apple/continue.
+	ContinueURI string
 	// Scopes are asked for on every login. Empty is name and email.
 	Scopes []string
 	// SecretLifetime is how long each client secret is signed for. Zero is
-	// [DefaultSecretLifetime]; at most [MaxSecretLifetime].
+	// [DefaultSecretLifetime]; whole seconds, from [MinSecretLifetime] to
+	// [MaxSecretLifetime].
 	SecretLifetime time.Duration
 	// HTTPClient makes the requests to Apple. Nil is a client with a
 	// fifteen-second timeout.
@@ -147,6 +189,10 @@ func New(cfg Config) (*Apple, error) {
 	if cfg.RedirectURI == "" {
 		cfg.RedirectURI = "/auth/apple/callback"
 	}
+	if cfg.ContinueURI == "" {
+		cfg.ContinueURI = "/auth/apple/continue"
+	}
+	cfg.Scopes = slices.Clone(cfg.Scopes)
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = []string{"name", "email"}
 	}
@@ -166,20 +212,30 @@ func New(cfg Config) (*Apple, error) {
 	return &Apple{cfg: cfg, secret: secret, keys: NewKeySet(cfg.KeysURL, cfg.HTTPClient, 0)}, nil
 }
 
-// pending is a login between the redirect and the callback, kept in the
-// cookie [CookieName].
+// pending is a login from the redirect to the continue route, kept in the
+// cookie [CookieName]; Answer is what Apple posted to the callback.
 type pending struct {
-	State       string `json:"state"`
-	NonceHash   string `json:"nonce_hash"`
-	CallbackURL string `json:"callback_url"`
-	ReturnTo    string `json:"return_to,omitempty"`
-	Expires     int64  `json:"expires"`
+	State       string  `json:"state"`
+	NonceHash   string  `json:"nonce_hash"`
+	CallbackURL string  `json:"callback_url"`
+	ReturnTo    string  `json:"return_to,omitempty"`
+	Expires     int64   `json:"expires"`
+	Answer      *answer `json:"answer,omitempty"`
+}
+
+// answer is Apple's form POST to the callback, as the browser sent it.
+type answer struct {
+	State string `json:"state"`
+	Code  string `json:"code,omitempty"`
+	User  string `json:"user,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // Redirect sends the user to Apple to sign in, and keeps the login's state,
-// the hash of its nonce and returnTo in the cookie [CookieName]. The cookie is
-// SameSite=None and Secure, because Apple's callback is a cross-site POST, on
-// which the browser sends no SameSite=Lax cookie (the session's included).
+// the hash of its nonce and returnTo in the cookie [CookieName]: __Host-,
+// Secure, Path /, no Domain, HttpOnly and SameSite=None, because Apple's
+// callback is a cross-site POST, on which the browser sends no SameSite=Lax
+// cookie. It answers [ErrSessionDomain] when SESSION_DOMAIN is set.
 //
 // returnTo is where the app sends the user once signed in, handed back by
 // [Apple.User]: empty, a path on this site, or a URL of the app's own origin.
@@ -188,6 +244,9 @@ func (a *Apple) Redirect(r *web.Request, returnTo string) *web.Response {
 	returnTo, ok := sameSite(r, returnTo)
 	if !ok {
 		return web.Fail(ErrReturnTo)
+	}
+	if config.From(r).Session.Domain != "" {
+		return web.Fail(ErrSessionDomain)
 	}
 	if _, faked := fakeOf(r.Context()); faked {
 		return inertia.Location("https://social.fake/apple/authorize")
@@ -219,10 +278,58 @@ func (a *Apple) Redirect(r *web.Request, returnTo string) *web.Response {
 	query.Set("nonce", nonce)
 	authorize.RawQuery = query.Encode()
 
-	kept := cookie.New(CookieName, string(value), loginLifetime)
-	kept.Path, kept.SameSite, kept.Secure = "/", http.SameSiteNoneMode, true
+	return inertia.Location(authorize.String()).WithCookie(loginCookie(value, loginLifetime))
+}
 
-	return inertia.Location(authorize.String()).WithCookie(kept)
+// loginCookie is the cookie [CookieName] holding value for maxAge.
+func loginCookie(value []byte, maxAge time.Duration) *http.Cookie {
+	kept := cookie.New(CookieName, string(value), maxAge)
+	kept.Path, kept.Domain, kept.SameSite, kept.Secure, kept.HttpOnly = "/", "", http.SameSiteNoneMode, true, true
+
+	return kept
+}
+
+// Callback is the handler of Apple's form POST to RedirectURI. Register its
+// route without the session and CSRF middleware:
+//
+//	route.Post("/auth/apple/callback", signIn.Callback).
+//		Without(middleware.StartSession{}, middleware.ValidateCSRFToken{})
+//
+// It checks nothing and signs no one in: it keeps the state, code, user and
+// error Apple posted in the login cookie and answers 303 See Other to
+// ContinueURI, a GET on the app's site, where the browser sends the session
+// cookie and [Apple.User] does the checks. A POST with no login cookie keeps
+// nothing, and User refuses it. A route that runs the session answers
+// [ErrCallbackSession].
+func (a *Apple) Callback(r *web.Request) *web.Response {
+	if r.HasSession() {
+		return web.Fail(ErrCallbackSession)
+	}
+	next := web.Redirect(a.cfg.ContinueURI).WithStatus(http.StatusSeeOther)
+	if _, faked := fakeOf(r.Context()); faked {
+		return next
+	}
+	login, ok := a.pendingOf(r)
+	if !ok || login.Answer != nil {
+		return next
+	}
+	posted := answer{
+		State: r.PostFormValue("state"),
+		Code:  r.PostFormValue("code"),
+		User:  r.PostFormValue("user"),
+		Error: r.PostFormValue("error"),
+	}
+	if len(posted.State) > maxField || len(posted.Code) > maxField || len(posted.Error) > maxField || len(posted.User) > maxUserField {
+		return next
+	}
+	login.Answer = &posted
+	value, err := json.Marshal(login)
+	if err != nil {
+		return web.Fail(err)
+	}
+	left := time.Unix(login.Expires, 0).Sub(a.cfg.Now())
+
+	return next.WithCookie(loginCookie(value, max(left, time.Second)))
 }
 
 // Login is a finished sign-in with Apple.
@@ -236,11 +343,12 @@ type Login struct {
 	ReturnTo string
 }
 
-// User finishes the login on the callback's POST: it checks the state against
-// the cookie [Apple.Redirect] set, exchanges the code for tokens with a signed
+// User finishes the login on the continue route's GET, with the app's own
+// session: it checks the state Apple posted to [Apple.Callback] against the
+// one [Apple.Redirect] kept, exchanges the code for tokens with a signed
 // client secret, verifies the ID token (signature, issuer, audience, expiry and
-// nonce) and returns the user. It returns [social.ErrInvalidState] when the
-// POST does not answer a login this browser started, [social.ErrDenied] when
+// nonce) and returns the user. It returns [social.ErrInvalidState] when Apple's
+// answer does not answer a login this browser started, or there is none, [social.ErrDenied] when
 // the user cancelled at Apple, and a [*social.ProviderError] when Apple fails
 // or a check fails: none of them signs anyone in. Pass the response to [Clear]
 // whatever the outcome.
@@ -255,17 +363,18 @@ func (a *Apple) User(r *web.Request) (*Login, error) {
 		return &Login{Profile: &profile}, nil
 	}
 	login, ok := a.pendingOf(r)
-	if !ok || subtle.ConstantTimeCompare([]byte(r.PostFormValue("state")), []byte(login.State)) != 1 {
+	if !ok || login.Answer == nil || subtle.ConstantTimeCompare([]byte(login.Answer.State), []byte(login.State)) != 1 {
 		return nil, social.ErrInvalidState
 	}
-	if reason := r.PostFormValue("error"); reason != "" {
+	posted := login.Answer
+	if reason := posted.Error; reason != "" {
 		if reason == "user_cancelled_authorize" {
 			return nil, social.ErrDenied
 		}
 
 		return nil, providerError("Apple returned %s to the callback", reason)
 	}
-	code := r.PostFormValue("code")
+	code := posted.Code
 	if code == "" {
 		return nil, social.ErrInvalidState
 	}
@@ -291,7 +400,7 @@ func (a *Apple) User(r *web.Request) (*Login, error) {
 	case string:
 		verified = claim == "true"
 	}
-	token := social.Token{Access: issued.AccessToken, Refresh: issued.RefreshToken, Scopes: a.cfg.Scopes}
+	token := social.Token{Access: issued.AccessToken, Refresh: issued.RefreshToken, Scopes: slices.Clone(a.cfg.Scopes)}
 	if issued.ExpiresIn > 0 {
 		token.ExpiresAt = a.cfg.Now().Add(time.Duration(issued.ExpiresIn) * time.Second)
 	}
@@ -301,7 +410,7 @@ func (a *Apple) User(r *web.Request) (*Login, error) {
 		Profile: &social.Profile{
 			Provider:      Provider,
 			ID:            text(claims, "sub"),
-			Name:          nameOf(r.PostFormValue("user")),
+			Name:          nameOf(posted.User),
 			Email:         email,
 			EmailVerified: verified && email != "",
 			Token:         token,
@@ -311,11 +420,11 @@ func (a *Apple) User(r *web.Request) (*Login, error) {
 	}, nil
 }
 
-// Clear returns res with the login's cookie removed. Pass the callback's
+// Clear returns res with the login's cookie removed. Pass the continue route's
 // response to it whether the login succeeded or not.
 func Clear(res *web.Response) *web.Response {
 	gone := cookie.Forget(CookieName)
-	gone.Path, gone.SameSite, gone.Secure = "/", http.SameSiteNoneMode, true
+	gone.Path, gone.Domain, gone.SameSite, gone.Secure, gone.HttpOnly = "/", "", http.SameSiteNoneMode, true, true
 
 	return res.WithCookie(gone)
 }
@@ -447,7 +556,8 @@ type fake struct {
 
 // Fake returns a copy of ctx in which signing in with Apple is short-circuited,
 // for the app's tests: [Apple.Redirect] redirects to
-// https://social.fake/apple/authorize, and [Apple.User] returns a copy of
+// https://social.fake/apple/authorize, [Apple.Callback] to the continue route,
+// and [Apple.User] returns a copy of
 // profile with its Provider set, without a cookie, a state or Apple. It is
 // this package's [social.Fake], which cannot reach a provider outside
 // social.User.
